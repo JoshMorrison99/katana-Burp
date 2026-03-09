@@ -192,14 +192,40 @@ class KatanaCrawler:
 
         return cmd
 
+    # Common installation locations for tools installed via Homebrew or `go install`
+    EXTRA_PATHS = [
+        os.path.expanduser("~/go/bin"),
+        "/usr/local/bin",
+        "/opt/homebrew/bin",
+        "/opt/homebrew/sbin",
+        "/usr/local/go/bin",
+    ]
+
+    def _resolve_binary(self, name):
+        """Return the absolute path to `name` by searching EXTRA_PATHS then PATH.
+        Jython's ProcessBuilder ignores the env PATH when resolving the binary,
+        so we must supply an absolute path ourselves."""
+        if os.path.isabs(name):
+            return name
+        search = self.EXTRA_PATHS + os.environ.get("PATH", "").split(":")
+        for directory in search:
+            candidate = os.path.join(directory, name)
+            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                return candidate
+        return name  # fall through and let Popen raise a useful error
+
     def start(self, url, opts):
         self._stop_evt.clear()
+        binary = self._resolve_binary(opts.get("binary", "katana"))
+        opts = dict(opts, binary=binary)
         cmd = self._build_cmd(url, opts)
         self._on_log("[*] Starting katana: " + " ".join(cmd))
 
         def run():
             try:
                 env = os.environ.copy()
+                env["PATH"] = ":".join(self.EXTRA_PATHS) + ":" + env.get("PATH", "")
+
                 self._proc = subprocess.Popen(
                     cmd,
                     stdout=subprocess.PIPE,
@@ -222,6 +248,7 @@ class KatanaCrawler:
                         self._on_log("[!] " + ln)
 
                 self._proc.wait()
+                self._on_log("[*] katana exited with rc=" + str(self._proc.returncode))
             except Exception as ex:
                 self._on_log("[!] Error: " + str(ex))
             finally:
@@ -242,22 +269,39 @@ class KatanaCrawler:
     def _parse_line(self, line):
         try:
             data = json.loads(line)
-            endpoint = data.get("endpoint", data.get("url", ""))
-            method    = data.get("method", "GET")
-            status    = str(data.get("status_code",
-                           data.get("response", {}).get("status_code", "")))
-            ctype     = data.get("content_type",
-                        data.get("response", {}).get("headers", {}).get("content-type", ""))
-            source    = data.get("source", "")
+            # katana v1+ nests fields under "request"/"response";
+            # older builds use a flat structure.
+            req  = data.get("request", {})
+            resp = data.get("response", {})
+
+            endpoint = (data.get("endpoint") or
+                        req.get("endpoint") or
+                        data.get("url") or "")
+            method   = req.get("method") or data.get("method", "GET")
+            status   = str(resp.get("status_code") or
+                           data.get("status_code", ""))
+
+            ct = (resp.get("headers", {}).get("content-type") or
+                  data.get("content_type", ""))
+            # katana may return content-type as a list
+            if isinstance(ct, list):
+                ct = ct[0] if ct else ""
+            ctype = ct
+
+            source = data.get("source") or req.get("tag", "")
+
             if endpoint:
                 self._on_found(endpoint, method, status, ctype, source)
                 self._on_log("[+] " + endpoint)
+            else:
+                # JSON we don't recognise – show raw so it's diagnosable
+                self._on_log("[?] unrecognised json: " + line[:200])
         except (ValueError, KeyError):
             # plain URL line (non-JSON fallback)
             if line.startswith("http"):
                 self._on_found(line, "", "", "", "")
                 self._on_log("[+] " + line)
-            else:
+            elif line:
                 self._on_log("    " + line)
 
 
@@ -709,7 +753,7 @@ class BurpExtender(IBurpExtender, ITab, IContextMenuFactory):
         self._stop_btn.setEnabled(True)
         self._progress.setVisible(True)
         self._progress.setIndeterminate(True)
-        self._set_status("Crawling " + url + " …", TEXT_INFO)
+        self._set_status("Crawling " + url + " ...", TEXT_INFO)
         self._log("=" * 60)
         self._log("[*] Target: " + url)
 
@@ -736,7 +780,7 @@ class BurpExtender(IBurpExtender, ITab, IContextMenuFactory):
     def _stop_crawl(self):
         if hasattr(self, "_crawler"):
             self._crawler.stop()
-        self._set_status("Stopping …", TEXT_WARNING)
+        self._set_status("Stopping ...", TEXT_WARNING)
 
     def _on_result(self, url, method, status, ctype, source):
         self._results.append({
@@ -766,7 +810,7 @@ class BurpExtender(IBurpExtender, ITab, IContextMenuFactory):
         self._progress.setIndeterminate(False)
         count = self._table_model.getRowCount()
         self._set_status(
-            "Crawl complete — {} endpoints discovered.".format(count),
+            "Crawl complete - {} endpoints discovered.".format(count),
             TEXT_SUCCESS
         )
         self._log("[*] Crawl finished. {} endpoints found.".format(count))
@@ -913,6 +957,10 @@ class BurpExtender(IBurpExtender, ITab, IContextMenuFactory):
         return headers
 
     def _log(self, msg):
+        # Suppress noisy Java TLS warnings about invalid SNI hostnames (underscores
+        # in Akamai/CDN names). These are benign Burp/JVM-level messages.
+        if "Illegal server name" in msg or "illegal_parameter" in msg:
+            return
         def _do():
             self._log_area.append(msg + "\n")
             self._log_area.setCaretPosition(self._log_area.getDocument().getLength())
